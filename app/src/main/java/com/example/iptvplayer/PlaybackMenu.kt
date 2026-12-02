@@ -101,7 +101,8 @@ internal fun PlaybackMenu(
     onSleep: (Int) -> Unit,
     onChannels: () -> Unit,
     onDismiss: () -> Unit,
-    timerMinutes: Int = remainingMinutes ?: 0
+    timerMinutes: Int = remainingMinutes ?: 0,
+    onPreviousChannel: (() -> Unit)? = null
 ) {
     var page by rememberSaveable { mutableStateOf(PlaybackMenuPage.HOME) }
     var trackRevision by remember { mutableIntStateOf(0) }
@@ -123,6 +124,11 @@ internal fun PlaybackMenu(
         when (page) {
             PlaybackMenuPage.HOME -> {
                 item { PlaybackOptionRow(PlaybackChoice("channels", "切换频道"), navigation = true, onClick = onChannels) }
+                if (onPreviousChannel != null) {
+                    item {
+                        PlaybackOptionRow(PlaybackChoice("previous-channel", "上一观看频道"), onClick = onPreviousChannel)
+                    }
+                }
                 items(PlaybackMenuPage.entries.filter { it != PlaybackMenuPage.HOME }) { destination ->
                     val detail = when (destination) {
                         PlaybackMenuPage.LINES -> lines.firstOrNull { it.selected }?.title ?: "暂无线路"

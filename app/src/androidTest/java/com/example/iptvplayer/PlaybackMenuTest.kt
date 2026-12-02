@@ -45,7 +45,11 @@ class PlaybackMenuTest {
         }
     }
 
-    private fun showMenu(player: Player? = null, programmes: List<Programme> = emptyList()) {
+    private fun showMenu(
+        player: Player? = null,
+        programmes: List<Programme> = emptyList(),
+        onPreviousChannel: (() -> Unit)? = null
+    ) {
         compose.setContent {
             inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
             IptvPlayerTheme(fontScale = 1.5f) {
@@ -53,7 +57,8 @@ class PlaybackMenuTest {
                     picture, remaining, programmes,
                     onLine = { selectedLine = it }, onPicture = { picture = it },
                     onSleep = { remaining = it.takeIf { it > 0 } },
-                    onChannels = { channelsOpened = true }, onDismiss = { closed = true })
+                    onChannels = { channelsOpened = true }, onDismiss = { closed = true },
+                    onPreviousChannel = onPreviousChannel)
             }
         }
     }
@@ -93,6 +98,7 @@ class PlaybackMenuTest {
 
     @Test fun absentTracksShowEmptyStatesAndChannelEntryWorks() {
         showMenu()
+        compose.onNodeWithText("上一观看频道").assertDoesNotExist()
         open("音轨")
         compose.onNodeWithText("当前源暂无可选音轨").assertIsDisplayed()
         back()
@@ -101,6 +107,17 @@ class PlaybackMenuTest {
         back()
         open("切换频道")
         compose.runOnIdle { assertTrue(channelsOpened) }
+    }
+
+    @Test fun previousChannelCanBeSelectedWithRemoteConfirm() {
+        var switched = false
+        showMenu(onPreviousChannel = { switched = true })
+        compose.runOnIdle { inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        compose.onNodeWithText("上一观看频道").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        compose.onNodeWithText("上一观看频道").assertIsFocused().performKeyInput {
+            pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
+        }
+        compose.runOnIdle { assertTrue(switched) }
     }
 
     @Test fun guideScrollsWithoutHidingClose() {

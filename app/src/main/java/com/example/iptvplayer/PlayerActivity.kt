@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -114,6 +115,9 @@ class PlayerActivity : ComponentActivity() {
         }
     }
     private var channelName by mutableStateOf("")
+    private var previousChannelName: String? = null
+    private var playbackInForeground = false
+    private var resumePlayback = true
     private var channelIndex = -1
     private var totalChannels = 0
     private var channelTvgIds: List<String> = emptyList()
@@ -161,6 +165,7 @@ class PlayerActivity : ComponentActivity() {
 
         urls = intent.getStringArrayListExtra(EXTRA_URLS) ?: emptyList()
         channelName = intent.getStringExtra(EXTRA_NAME) ?: ""
+        previousChannelName = getRecentChannels(this).firstOrNull { it != channelName }
         isCatchupPlayback = intent.getBooleanExtra(EXTRA_IS_CATCHUP, false)
 
         val allChannels = ChannelCache.channels
@@ -200,6 +205,10 @@ class PlayerActivity : ComponentActivity() {
             .also { exoPlayer ->
                 exoPlayer.setHandleAudioBecomingNoisy(true)
                 exoPlayer.addListener(object : Player.Listener {
+                    override fun onEvents(player: Player, events: Player.Events) {
+                        updateScreenAwake()
+                    }
+
                     override fun onPlaybackStateChanged(state: Int) {
                         when (state) {
                             Player.STATE_READY -> {
@@ -225,7 +234,10 @@ class PlayerActivity : ComponentActivity() {
                                 }
                                 schedulePlaybackTimeout()
                             }
-                            Player.STATE_ENDED -> tryNextLine("直播已中断")
+                            Player.STATE_ENDED -> {
+                                cancelPlaybackTimeout()
+                                if (isCatchupPlayback) exoPlayer.pause() else tryNextLine("直播已中断")
+                            }
                             Player.STATE_IDLE -> Unit
                         }
                     }
@@ -310,7 +322,10 @@ class PlayerActivity : ComponentActivity() {
             onSleep = ::configureSleepTimer,
             onChannels = { menuVisible = false; openChannelList() },
             onDismiss = { menuVisible = false },
-            timerMinutes = sleepDuration)
+            timerMinutes = sleepDuration,
+            onPreviousChannel = previousChannelIndex().takeIf { it >= 0 }?.let {
+                { menuVisible = false; switchToPreviousChannel() }
+            })
     }
 
     private fun playbackLineChoices(): List<PlaybackChoice> {
@@ -348,6 +363,7 @@ class PlayerActivity : ComponentActivity() {
     /** 换台/选台的公共入口：更新当前频道状态、记录最近观看并从头开始播放。 */
     private fun startChannel(channel: Channel, index: Int, total: Int, action: String) {
         channelListVisible = false
+        if (channelName.isNotBlank() && channelName != channel.name) previousChannelName = channelName
         channelIndex = index
         channelName = channel.name
         channelTvgIds = channel.tvgIds
@@ -367,6 +383,13 @@ class PlayerActivity : ComponentActivity() {
         val current = if (channelIndex in allChannels.indices) channelIndex else 0
         val newIndex = ((current + delta) % allChannels.size + allChannels.size) % allChannels.size
         startChannel(allChannels[newIndex], newIndex, allChannels.size, "换台")
+    }
+
+    private fun previousChannelIndex(): Int =
+        ChannelCache.channels.indexOfFirst { it.name == previousChannelName && it.urls.isNotEmpty() }
+
+    private fun switchToPreviousChannel() {
+        playChannelAt(previousChannelIndex())
     }
 
     // PlayerView 会优先消费方向键，因此需要在 Activity 最外层拦截换台按键。
@@ -410,11 +433,11 @@ class PlayerActivity : ComponentActivity() {
                 if (event.repeatCount == 0) openChannelList()
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_UP -> {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                 if (event.repeatCount == 0) switchChannel(-1)
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                 if (event.repeatCount == 0) switchChannel(1)
                 return true
             }
@@ -587,23 +610,41 @@ class PlayerActivity : ComponentActivity() {
             finish()
             return
         }
-        if (playerState != PlayerUiState.ERROR) {
-            if (player?.playWhenReady != true) player?.play()
+        playbackInForeground = true
+        if (playerState != PlayerUiState.ERROR && resumePlayback) {
+            player?.play()
             if (playerState == PlayerUiState.LOADING) {
                 schedulePlaybackTimeout()
             } else if (playerState == PlayerUiState.PLAYING) {
                 scheduleStablePlaybackMark()
             }
         }
+        updateScreenAwake()
     }
 
     override fun onPause() {
+        playbackInForeground = false
+        resumePlayback = player?.playWhenReady == true
+        updateScreenAwake()
         cancelPlaybackTimeout()
         mainHandler.removeCallbacks(markPlaybackStable)
         mainHandler.removeCallbacks(hideChannelInfo)
         mainHandler.removeCallbacks(hidePlaybackActionsRunnable)
         player?.pause()
         super.onPause()
+    }
+
+    private fun updateScreenAwake() {
+        val activeVideo = player?.let {
+            it.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                it.playWhenReady &&
+                it.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+                (it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING)
+        } == true
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val keepAwake = playbackInForeground && activeVideo
+        if (keepAwake == ((window.attributes.flags and flag) != 0)) return
+        if (keepAwake) window.addFlags(flag) else window.clearFlags(flag)
     }
 
     override fun onStop() {
@@ -723,7 +764,6 @@ fun PlayerScreen(
             factory = { context ->
                 PlayerView(context).apply {
                     this.player = player
-                    keepScreenOn = true
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     controllerShowTimeoutMs = 3_000
                     controllerAutoShow = false
