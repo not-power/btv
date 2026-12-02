@@ -294,14 +294,27 @@ class AppleUiTest {
 
     @Test fun playbackChannelPanelStaysUsable() {
         var selected = -1
+        var grouped by mutableStateOf(false)
         compose.setContent {
             IptvPlayerTheme {
                 Box(Modifier.fillMaxSize().background(Color(0xFF202124))) {
-                    ChannelSelectOverlay(channels, 0, 0, 0, { selected = it }, {})
+                    ChannelSelectOverlay(
+                        channels = if (grouped) channels.drop(2) else channels,
+                        selectedIndex = 0,
+                        playingIndex = if (grouped) -1 else 0,
+                        epgRevision = 0,
+                        onChannelSelected = { selected = it + if (grouped) 2 else 0 },
+                        onClose = {},
+                        groupLabel = if (grouped) "卫视" else "全部频道",
+                        onNextGroup = { grouped = !grouped }
+                    )
                 }
             }
         }
         screenshot("channel-panel")
+        compose.onNodeWithContentDescription("下一分组").performClick()
+        compose.onNodeWithText("卫视").assertIsDisplayed()
+        compose.onNodeWithText(channels[0].name).assertDoesNotExist()
         compose.onNodeWithText("湖南卫视").performScrollTo().performTouchInput { click() }
         compose.runOnIdle { assertEquals(2, selected) }
     }

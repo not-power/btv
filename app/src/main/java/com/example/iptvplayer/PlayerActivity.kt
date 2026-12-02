@@ -125,15 +125,23 @@ class PlayerActivity : ComponentActivity() {
     private var currentAttemptUrl: String? = null
     private var currentAttemptLastResult: Boolean? = null
     private var playbackStartedForAttempt = false
+    private var attemptStartedAtMs = 0L
+    private var firstFrameMs: Long? = null
+    private val lineTimings by lazy { getSharedPreferences("line_timings", MODE_PRIVATE) }
     private var lineTransitionInProgress = false
 
     // 左侧悬浮频道选择面板：DPAD_LEFT 呼出，面板内上下移动、OK 播放、BACK/LEFT 关闭。
     private var channelListVisible by mutableStateOf(false)
     private var channelListSelection by mutableIntStateOf(0)
+    private var panelGroups by mutableStateOf<List<Pair<String, List<Int>>>>(emptyList())
+    private var panelSnapshot = emptyList<Channel>()
+    private var panelGroupIndex by mutableIntStateOf(0)
 
     private val playbackTimeout = Runnable {
-        if (playerState == PlayerUiState.LOADING) {
-            tryNextLine(if (playbackStartedForAttempt) "缓冲超时" else "连接超时")
+        if (playbackInForeground && player?.playWhenReady == true &&
+            (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt)) {
+            val earlyFallback = !playbackStartedForAttempt && hasAlternateLine()
+            tryNextLine(if (playbackStartedForAttempt) "缓冲超时" else "首帧超时", earlyFallback)
         }
     }
 
@@ -212,9 +220,12 @@ class PlayerActivity : ComponentActivity() {
                     override fun onPlaybackStateChanged(state: Int) {
                         when (state) {
                             Player.STATE_READY -> {
-                                cancelPlaybackTimeout()
+                                if (playbackStartedForAttempt ||
+                                    !exoPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+                                    playbackStartedForAttempt = true
+                                    cancelPlaybackTimeout()
+                                }
                                 lineTransitionInProgress = false
-                                playbackStartedForAttempt = true
                                 exoPlayer.videoFormat?.let { format ->
                                     updatePlaybackResolution(format.width, format.height)
                                 }
@@ -251,6 +262,18 @@ class PlayerActivity : ComponentActivity() {
                         updatePlaybackResolution(videoSize.width, videoSize.height)
                     }
 
+                    override fun onRenderedFirstFrame() {
+                        if (playbackStartedForAttempt) return
+                        playbackStartedForAttempt = true
+                        if (playbackInForeground) {
+                            val elapsed = SystemClock.elapsedRealtime() - attemptStartedAtMs
+                            firstFrameMs = elapsed
+                            AppLog.log("$channelName 线路 ${currentLineIndex + 1} 首帧 ${elapsed}ms")
+                        }
+                        if (exoPlayer.playbackState == Player.STATE_READY) cancelPlaybackTimeout()
+                        updatePlaybackResolution(exoPlayer.videoSize.width, exoPlayer.videoSize.height)
+                    }
+
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         if (isPlaying && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                             scheduleStablePlaybackMark()
@@ -263,6 +286,10 @@ class PlayerActivity : ComponentActivity() {
 
         setContent {
             IptvPlayerTheme(fontScale = fontScaleFor(getFontSize(this))) {
+                val panelGroup = panelGroups.getOrNull(panelGroupIndex)
+                val panelChannels = remember(panelGroup) {
+                    panelGroup?.second?.mapNotNull(panelSnapshot::getOrNull).orEmpty()
+                }
                 PlayerScreen(
                     player = player,
                     playerState = playerState,
@@ -276,11 +303,13 @@ class PlayerActivity : ComponentActivity() {
                     playbackQuality = playbackQuality,
                     channelInfoVisible = channelInfoVisible,
                     playbackActionsVisible = playbackActionsVisible,
-                    channels = allChannels,
+                    channels = panelChannels,
                     channelListVisible = channelListVisible,
                     channelListSelection = channelListSelection,
-                    playingIndex = channelIndex,
-                    onChannelSelected = { index -> playChannelAt(index) },
+                    playingIndex = panelChannels.indexOfFirst { it.name == channelName },
+                    onChannelSelected = ::playPanelChannel,
+                    channelGroupLabel = panelGroup?.first,
+                    onNextChannelGroup = if (panelGroups.size > 1) ::nextPanelGroup else null,
                     onOpenChannels = { openChannelList() },
                     onCloseChannels = { channelListVisible = false },
                     onRetry = { startFromFirst() },
@@ -334,6 +363,7 @@ class PlayerActivity : ComponentActivity() {
             val quality = channel?.lineQuality?.firstOrNull { it.url == url }
             PlaybackChoice(index.toString(), "线路 ${index + 1}",
                 listOfNotNull(quality?.measuredResolution?.label ?: quality?.resolution?.label ?: channel?.urlQualityHints?.get(url),
+                    recentFirstFrameMs(url)?.let { "历史首帧 ${it}ms" },
                     if (url in failedAttemptUrls) "本轮播放失败" else null)
                     .joinToString(" · ").takeIf { it.isNotBlank() },
                 selected = index == currentLineIndex)
@@ -399,7 +429,6 @@ class PlayerActivity : ComponentActivity() {
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         if (event.repeatCount == 0) showPlaybackActionsBriefly()
 
-        // 悬浮频道面板打开时：方向键只移动选择，OK 播放，BACK/LEFT 关闭。
         if (channelListVisible) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> {
@@ -407,13 +436,18 @@ class PlayerActivity : ComponentActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (event.repeatCount == 0 && channelListSelection < ChannelCache.channels.lastIndex) {
+                    if (event.repeatCount == 0 &&
+                        channelListSelection + 1 < panelGroups[panelGroupIndex].second.size) {
                         channelListSelection++
                     }
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    playChannelAt(channelListSelection)
+                    if (event.repeatCount == 0) playPanelChannel(channelListSelection)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (event.repeatCount == 0) nextPanelGroup()
                     return true
                 }
                 KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -460,8 +494,32 @@ class PlayerActivity : ComponentActivity() {
     private fun openChannelList() {
         val allChannels = ChannelCache.channels
         if (allChannels.isEmpty()) return
-        channelListSelection = channelIndex.coerceIn(0, allChannels.lastIndex)
+        panelSnapshot = allChannels
+        panelGroups = buildList {
+            add("全部频道" to allChannels.indices.toList())
+            val favorites = getFavorites(this@PlayerActivity)
+            val favoriteIndices = allChannels.indices.filter { allChannels[it].name in favorites }
+            if (favoriteIndices.isNotEmpty()) add("收藏频道" to favoriteIndices)
+            allChannels.indices.groupBy { allChannels[it].group }.forEach { (group, indices) ->
+                add(group to indices)
+            }
+        }
+        panelGroupIndex = 0
+        channelListSelection = allChannels.indexOfFirst { it.name == channelName }.coerceAtLeast(0)
         channelListVisible = true
+    }
+
+    private fun nextPanelGroup() {
+        if (panelGroups.size < 2) return
+        panelGroupIndex = (panelGroupIndex + 1) % panelGroups.size
+        channelListSelection = panelGroups[panelGroupIndex].second
+            .indexOfFirst { panelSnapshot[it].name == channelName }.coerceAtLeast(0)
+    }
+
+    private fun playPanelChannel(index: Int) {
+        val snapshotIndex = panelGroups.getOrNull(panelGroupIndex)?.second?.getOrNull(index) ?: return
+        val name = panelSnapshot[snapshotIndex].name
+        playChannelAt(ChannelCache.channels.indexOfFirst { it.name == name })
     }
 
     /** 播放悬浮面板中选中的频道，并关闭面板。 */
@@ -476,7 +534,9 @@ class PlayerActivity : ComponentActivity() {
     private fun startFromFirst() {
         lineTransitionInProgress = false
         failedAttemptUrls = emptySet()
-        urls = prioritizePlaybackUrls(urls) { url -> getFailCount(this, url) }
+        urls = prioritizePlaybackUrls(urls, ::recentFirstFrameMs) { url ->
+            getFailCount(this, url) + if (!isCatchupPlayback && recentlySlow(url)) 1 else 0
+        }
         currentLineIndex = 0
         if (urls.isEmpty()) {
             showPlaybackError("这个频道暂时没有可用线路，请稍后再试")
@@ -485,11 +545,15 @@ class PlayerActivity : ComponentActivity() {
         startPlayback(urls.first(), "正在连接直播源…")
     }
 
-    private fun tryNextLine(reason: String) {
+    private fun tryNextLine(reason: String, earlyFallback: Boolean = false) {
         if (lineTransitionInProgress) return
         lineTransitionInProgress = true
         cancelPlaybackTimeout()
-        recordCurrentAttempt(success = false)
+        if (earlyFallback) {
+            if (!isCatchupPlayback) currentAttemptUrl?.let { url ->
+                lineTimings.edit().putLong("${lineTimingKey(url)}.slow", System.currentTimeMillis()).apply()
+            }
+        } else recordCurrentAttempt(success = false)
         currentAttemptUrl?.let { failedAttemptUrls = failedAttemptUrls + it }
         val nextIndex = nextUntriedLine(urls, currentLineIndex, failedAttemptUrls)
         if (nextIndex != null) {
@@ -515,6 +579,8 @@ class PlayerActivity : ComponentActivity() {
         currentAttemptUrl = url
         currentAttemptLastResult = null
         playbackStartedForAttempt = false
+        attemptStartedAtMs = SystemClock.elapsedRealtime()
+        firstFrameMs = null
         playbackQuality = null
         mainHandler.removeCallbacks(markPlaybackStable)
 
@@ -534,7 +600,6 @@ class PlayerActivity : ComponentActivity() {
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
-        exoPlayer.clearMediaItems()
         exoPlayer.setMediaItem(mediaItem)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -557,8 +622,29 @@ class PlayerActivity : ComponentActivity() {
         if (currentAttemptLastResult == success) return
         currentAttemptLastResult = success
         recordLineResult(this, url, success)
+        if (success && !isCatchupPlayback) firstFrameMs?.let { sample ->
+            val key = lineTimingKey(url)
+            lineTimings.edit()
+                .putLong(key, smoothFirstFrameMs(recentFirstFrameMs(url), sample))
+                .putLong("$key.time", System.currentTimeMillis())
+                .remove("$key.slow")
+                .apply()
+        }
         AppLog.log("$channelName 线路 ${currentLineIndex + 1}${if (success) "播放成功" else "播放失败，已记录"}")
     }
+
+    private fun lineTimingKey(url: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    private fun recentFirstFrameMs(url: String): Long? {
+        val key = lineTimingKey(url)
+        val age = System.currentTimeMillis() - lineTimings.getLong("$key.time", 0L)
+        return lineTimings.getLong(key, 0L).takeIf { it > 0 && age in 0..604_800_000L }
+    }
+
+    private fun recentlySlow(url: String): Boolean =
+        System.currentTimeMillis() - lineTimings.getLong("${lineTimingKey(url)}.slow", 0L) in 0..3_600_000L
 
     private fun showPlaybackError(message: String) {
         cancelPlaybackTimeout()
@@ -591,11 +677,15 @@ class PlayerActivity : ComponentActivity() {
 
     private fun schedulePlaybackTimeout() {
         mainHandler.removeCallbacks(playbackTimeout)
-        mainHandler.postDelayed(
-            playbackTimeout,
-            PlaybackTuning.timeoutMs(playbackStartedForAttempt)
-        )
+        val recentTiming = if (playbackStartedForAttempt || isCatchupPlayback) null
+            else currentAttemptUrl?.let(::recentFirstFrameMs)
+        val timeout = PlaybackTuning.timeoutMs(playbackStartedForAttempt, hasAlternateLine(), recentTiming)
+        val elapsed = if (playbackStartedForAttempt) 0L else SystemClock.elapsedRealtime() - attemptStartedAtMs
+        mainHandler.postDelayed(playbackTimeout, (timeout - elapsed).coerceAtLeast(0))
     }
+
+    private fun hasAlternateLine(): Boolean =
+        urls.indices.any { it != currentLineIndex && urls[it] !in failedAttemptUrls }
 
     private fun scheduleStablePlaybackMark() {
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -612,8 +702,9 @@ class PlayerActivity : ComponentActivity() {
         }
         playbackInForeground = true
         if (playerState != PlayerUiState.ERROR && resumePlayback) {
+            if (!playbackStartedForAttempt) attemptStartedAtMs = SystemClock.elapsedRealtime()
             player?.play()
-            if (playerState == PlayerUiState.LOADING) {
+            if (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt) {
                 schedulePlaybackTimeout()
             } else if (playerState == PlayerUiState.PLAYING) {
                 scheduleStablePlaybackMark()
@@ -625,6 +716,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPause() {
         playbackInForeground = false
         resumePlayback = player?.playWhenReady == true
+        firstFrameMs = null
         updateScreenAwake()
         cancelPlaybackTimeout()
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -709,7 +801,9 @@ fun PlayerScreen(
     pictureMode: PictureMode = PictureMode.FIT,
     onOpenMenu: () -> Unit = {},
     playbackActionsVisible: Boolean = true,
-    onPlaybackActionsChanged: (Boolean) -> Unit = {}
+    onPlaybackActionsChanged: (Boolean) -> Unit = {},
+    channelGroupLabel: String? = null,
+    onNextChannelGroup: (() -> Unit)? = null
 ) {
     BackHandler(enabled = channelListVisible) { onCloseChannels() }
     val context = LocalContext.current
@@ -930,7 +1024,9 @@ fun PlayerScreen(
                 playingIndex = playingIndex,
                 epgRevision = epgRefreshTick,
                 onChannelSelected = onChannelSelected,
-                onClose = onCloseChannels
+                onClose = onCloseChannels,
+                groupLabel = channelGroupLabel,
+                onNextGroup = onNextChannelGroup
             )
         }
     }
@@ -948,12 +1044,14 @@ fun ChannelSelectOverlay(
     playingIndex: Int,
     epgRevision: Int,
     onChannelSelected: (Int) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    groupLabel: String? = null,
+    onNextGroup: (() -> Unit)? = null
 ) {
     val listState = rememberLazyListState()
     // 选中项变化时滚动到可见位置（居中附近）。用无动画的 scrollToItem，
     // 避免逐帧动画在低端/模拟器环境造成主线程卡顿。
-    LaunchedEffect(selectedIndex) {
+    LaunchedEffect(channels, selectedIndex) {
         listState.scrollToItem((selectedIndex - 4).coerceAtLeast(0))
     }
 
@@ -977,16 +1075,21 @@ fun ChannelSelectOverlay(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "频道列表",
+                groupLabel ?: "频道列表",
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-            Spacer(modifier = Modifier.weight(1f))
             Text(
                 "${channels.size} 个频道",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp
             )
+            if (onNextGroup != null) {
+                ToolbarAction(UiIcons.ChevronRight, "下一分组", onNextGroup, showLabel = false)
+            }
             ToolbarAction(UiIcons.X, "关闭频道列表", onClose, showLabel = false)
         }
         Spacer(modifier = Modifier.height(6.dp))
