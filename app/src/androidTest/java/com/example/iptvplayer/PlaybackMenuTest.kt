@@ -29,6 +29,7 @@ class PlaybackMenuTest {
     private val landscape get() = InstrumentationRegistry.getArguments().getString("orientation") == "landscape"
     private var picture by mutableStateOf(PictureMode.FIT)
     private var remaining by mutableStateOf<Int?>(null)
+    private var diagnostics by mutableStateOf(PlaybackDiagnostics())
     private var selectedLine = -1
     private var closed = false
     private var channelsOpened = false
@@ -58,7 +59,7 @@ class PlaybackMenuTest {
                     onLine = { selectedLine = it }, onPicture = { picture = it },
                     onSleep = { remaining = it.takeIf { it > 0 } },
                     onChannels = { channelsOpened = true }, onDismiss = { closed = true },
-                    onPreviousChannel = onPreviousChannel)
+                    onPreviousChannel = onPreviousChannel, diagnostics = diagnostics)
             }
         }
     }
@@ -68,6 +69,28 @@ class PlaybackMenuTest {
         compose.onNodeWithText(title).performScrollTo().performTouchInput { click() }
     }
     private fun back() = compose.onNodeWithContentDescription("返回").performClick()
+
+    @Test fun remoteOpensDiagnosticsAndNewLineReplacesOldMetrics() {
+        diagnostics = PlaybackDiagnostics(attemptId = "first", line = 1, firstFrameMs = 850, droppedFrames = 4)
+        showMenu()
+        val list = compose.onNodeWithTag("playback-options-list")
+        list.performScrollToNode(hasText("播放诊断"))
+        compose.runOnIdle { inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        compose.onNodeWithText("播放诊断").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        compose.onNodeWithText("播放诊断").assertIsFocused().performKeyInput {
+            pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
+        }
+        list.performScrollToNode(hasText("850 ms"))
+        compose.onNodeWithText("850 ms").assertIsDisplayed()
+        compose.runOnIdle { diagnostics = PlaybackDiagnostics(attemptId = "next", line = 2, droppedFrames = 0) }
+        list.performScrollToNode(hasText("线路 2"))
+        compose.onNodeWithText("线路 2").assertIsDisplayed()
+        compose.onNodeWithText("850 ms").assertDoesNotExist()
+        list.performScrollToNode(hasText("掉帧数"))
+        compose.onNodeWithText("掉帧数").assertIsDisplayed()
+        back()
+        compose.onNodeWithText("播放选项").assertIsDisplayed()
+    }
 
     @Test fun pictureAndSleepApplyImmediatelyWithFixedCloseAction() {
         showMenu()

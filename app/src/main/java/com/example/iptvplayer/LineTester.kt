@@ -46,7 +46,8 @@ data class LineQuality(
     val score: Int,           // 网络分 0-100：>=70 流畅，30-69 一般，<30 慢/不可用
     val resolution: StreamResolution? = null,
     val throughputKbps: Int? = null,
-    val measuredResolution: StreamResolution? = null
+    val measuredResolution: StreamResolution? = null,
+    val videoVariants: List<VideoSignal> = emptyList()
 )
 
 /**
@@ -159,7 +160,8 @@ suspend fun testLine(
                         latencyMs = latency,
                         score = networkQuality.score,
                         resolution = resolution,
-                        throughputKbps = networkQuality.throughputKbps
+                        throughputKbps = networkQuality.throughputKbps,
+                        videoVariants = hlsVideoVariants(probe.toString(Charsets.UTF_8))
                     )
                 } else {
                     // 有响应但没内容：也算失败

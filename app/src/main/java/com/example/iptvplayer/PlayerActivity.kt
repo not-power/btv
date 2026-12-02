@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.Timeline
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
@@ -70,7 +72,11 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -127,6 +133,9 @@ class PlayerActivity : ComponentActivity() {
     private var playbackStartedForAttempt = false
     private var attemptStartedAtMs = 0L
     private var firstFrameMs: Long? = null
+    private var selectionStartedAtMs: Long? = null
+    private var attemptSequence = 0L
+    private var diagnostics by mutableStateOf(PlaybackDiagnostics())
     private val lineTimings by lazy { getSharedPreferences("line_timings", MODE_PRIVATE) }
     private var lineTransitionInProgress = false
 
@@ -212,6 +221,7 @@ class PlayerActivity : ComponentActivity() {
             .build()
             .also { exoPlayer ->
                 exoPlayer.setHandleAudioBecomingNoisy(true)
+                exoPlayer.addAnalyticsListener(playbackAnalytics())
                 exoPlayer.addListener(object : Player.Listener {
                     override fun onEvents(player: Player, events: Player.Events) {
                         updateScreenAwake()
@@ -260,18 +270,6 @@ class PlayerActivity : ComponentActivity() {
 
                     override fun onVideoSizeChanged(videoSize: VideoSize) {
                         updatePlaybackResolution(videoSize.width, videoSize.height)
-                    }
-
-                    override fun onRenderedFirstFrame() {
-                        if (playbackStartedForAttempt) return
-                        playbackStartedForAttempt = true
-                        if (playbackInForeground) {
-                            val elapsed = SystemClock.elapsedRealtime() - attemptStartedAtMs
-                            firstFrameMs = elapsed
-                            AppLog.log("$channelName 线路 ${currentLineIndex + 1} 首帧 ${elapsed}ms")
-                        }
-                        if (exoPlayer.playbackState == Player.STATE_READY) cancelPlaybackTimeout()
-                        updatePlaybackResolution(exoPlayer.videoSize.width, exoPlayer.videoSize.height)
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -328,7 +326,74 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        startFromFirst()
+        startFromFirst(intent.getLongExtra(EXTRA_SELECTION_STARTED, 0L)
+            .takeIf { it in 1..SystemClock.elapsedRealtime() } ?: SystemClock.elapsedRealtime())
+    }
+
+    @UnstableApi
+    private fun playbackAnalytics(): AnalyticsListener = object : AnalyticsListener {
+        private val window = Timeline.Window()
+
+        private fun attemptId(event: AnalyticsListener.EventTime): String? =
+            if (event.windowIndex in 0 until event.timeline.windowCount)
+                event.timeline.getWindow(event.windowIndex, window).mediaItem.mediaId else null
+
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?
+        ) {
+            diagnostics = diagnostics.update(attemptId(eventTime)) {
+                val mime = format.sampleMimeType.orEmpty()
+                val hdr = when {
+                    mime == "video/dolby-vision" -> "Dolby Vision"
+                    format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+                    format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR (PQ)"
+                    format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_SDR -> "SDR"
+                    else -> null
+                }
+                it.copy(signal = VideoSignal(mime, format.width, format.height, format.frameRate), hdr = hdr)
+            }
+        }
+
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime, decoderName: String,
+            initializedTimestampMs: Long, initializationDurationMs: Long
+        ) {
+            diagnostics = diagnostics.update(attemptId(eventTime)) {
+                it.copy(hardware = DeviceVideoDecoders.hardwareAccelerated(decoderName),
+                    decoderMs = initializationDurationMs, droppedFrames = it.droppedFrames ?: 0)
+            }
+        }
+
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+            diagnostics = diagnostics.update(attemptId(eventTime)) {
+                it.copy(droppedFrames = (it.droppedFrames ?: 0) + droppedFrames)
+            }
+        }
+
+        override fun onLoadCompleted(eventTime: AnalyticsListener.EventTime, info: LoadEventInfo, data: MediaLoadData) {
+            if (data.dataType != C.DATA_TYPE_MEDIA) return
+            diagnostics = diagnostics.update(attemptId(eventTime)) {
+                if (it.firstMediaLoadMs == null) it.copy(firstMediaLoadMs = info.loadDurationMs) else it
+            }
+        }
+
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            if (attemptId(eventTime) != diagnostics.attemptId || playbackStartedForAttempt) return
+            playbackStartedForAttempt = true
+            if (playbackInForeground) {
+                val elapsed = (renderTimeMs - attemptStartedAtMs).coerceAtLeast(0)
+                val total = selectionStartedAtMs?.let { (renderTimeMs - it).coerceAtLeast(0) }
+                firstFrameMs = elapsed
+                diagnostics = diagnostics.copy(firstFrameMs = elapsed, selectionToFrameMs = total)
+                AppLog.log("线路 ${currentLineIndex + 1} 首帧 ${elapsed}ms，选台总耗时 ${total?.let { "${it}ms" } ?: "未知"}")
+            }
+            player?.let {
+                if (it.playbackState == Player.STATE_READY) cancelPlaybackTimeout()
+                updatePlaybackResolution(it.videoSize.width, it.videoSize.height)
+            }
+        }
     }
 
     @UnstableApi
@@ -352,6 +417,7 @@ class PlayerActivity : ComponentActivity() {
             onChannels = { menuVisible = false; openChannelList() },
             onDismiss = { menuVisible = false },
             timerMinutes = sleepDuration,
+            diagnostics = diagnostics,
             onPreviousChannel = previousChannelIndex().takeIf { it >= 0 }?.let {
                 { menuVisible = false; switchToPreviousChannel() }
             })
@@ -372,6 +438,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun selectLine(index: Int) {
         if (index !in urls.indices) return
+        selectionStartedAtMs = SystemClock.elapsedRealtime()
         failedAttemptUrls = emptySet()
         currentLineIndex = index
         lineTransitionInProgress = false
@@ -531,14 +598,22 @@ class PlayerActivity : ComponentActivity() {
         showChannelInfoBriefly()
     }
 
-    private fun startFromFirst() {
+    private fun startFromFirst(selectionTimeMs: Long = SystemClock.elapsedRealtime()) {
+        selectionStartedAtMs = selectionTimeMs
         lineTransitionInProgress = false
         failedAttemptUrls = emptySet()
-        urls = prioritizePlaybackUrls(urls, ::recentFirstFrameMs) { url ->
+        val variants = ChannelCache.channels.firstOrNull { it.name == channelName }
+            ?.lineQuality.orEmpty().associateBy { it.url }
+        urls = prioritizePlaybackUrls(urls, ::recentFirstFrameMs, decodeFit = { url ->
+            if (isCatchupPlayback) DecodeFit.UNKNOWN else lineDecodeFit(
+                variants[url]?.videoVariants.orEmpty(), recentVideoSignal(url), DeviceVideoDecoders::classify
+            )
+        }) { url ->
             getFailCount(this, url) + if (!isCatchupPlayback && recentlySlow(url)) 1 else 0
         }
         currentLineIndex = 0
         if (urls.isEmpty()) {
+            diagnostics = PlaybackDiagnostics()
             showPlaybackError("这个频道暂时没有可用线路，请稍后再试")
             return
         }
@@ -580,11 +655,12 @@ class PlayerActivity : ComponentActivity() {
         currentAttemptLastResult = null
         playbackStartedForAttempt = false
         attemptStartedAtMs = SystemClock.elapsedRealtime()
+        diagnostics = PlaybackDiagnostics(attemptId = "attempt-${++attemptSequence}", line = currentLineIndex + 1)
         firstFrameMs = null
         playbackQuality = null
         mainHandler.removeCallbacks(markPlaybackStable)
 
-        val mediaItemBuilder = MediaItem.Builder().setUri(url)
+        val mediaItemBuilder = MediaItem.Builder().setUri(url).setMediaId(diagnostics.attemptId)
         if (!isCatchupPlayback) {
             mediaItemBuilder.setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
@@ -624,10 +700,12 @@ class PlayerActivity : ComponentActivity() {
         recordLineResult(this, url, success)
         if (success && !isCatchupPlayback) firstFrameMs?.let { sample ->
             val key = lineTimingKey(url)
+            val signal = diagnostics.signal?.takeIf { it.complete }
             lineTimings.edit()
                 .putLong(key, smoothFirstFrameMs(recentFirstFrameMs(url), sample))
                 .putLong("$key.time", System.currentTimeMillis())
                 .remove("$key.slow")
+                .putString("$key.video", signal?.let { "${it.mime} ${it.width} ${it.height} ${it.fps}" })
                 .apply()
         }
         AppLog.log("$channelName 线路 ${currentLineIndex + 1}${if (success) "播放成功" else "播放失败，已记录"}")
@@ -645,6 +723,14 @@ class PlayerActivity : ComponentActivity() {
 
     private fun recentlySlow(url: String): Boolean =
         System.currentTimeMillis() - lineTimings.getLong("${lineTimingKey(url)}.slow", 0L) in 0..3_600_000L
+
+    private fun recentVideoSignal(url: String): VideoSignal? {
+        if (recentFirstFrameMs(url) == null) return null
+        val parts = lineTimings.getString("${lineTimingKey(url)}.video", null)?.split(' ') ?: return null
+        if (parts.size != 4) return null
+        return VideoSignal(parts[0], parts[1].toIntOrNull() ?: return null,
+            parts[2].toIntOrNull() ?: return null, parts[3].toFloatOrNull() ?: return null)
+    }
 
     private fun showPlaybackError(message: String) {
         cancelPlaybackTimeout()
@@ -702,7 +788,9 @@ class PlayerActivity : ComponentActivity() {
         }
         playbackInForeground = true
         if (playerState != PlayerUiState.ERROR && resumePlayback) {
-            if (!playbackStartedForAttempt) attemptStartedAtMs = SystemClock.elapsedRealtime()
+            if (!playbackStartedForAttempt && selectionStartedAtMs == null) {
+                attemptStartedAtMs = SystemClock.elapsedRealtime()
+            }
             player?.play()
             if (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt) {
                 schedulePlaybackTimeout()
@@ -717,6 +805,7 @@ class PlayerActivity : ComponentActivity() {
         playbackInForeground = false
         resumePlayback = player?.playWhenReady == true
         firstFrameMs = null
+        selectionStartedAtMs = null
         updateScreenAwake()
         cancelPlaybackTimeout()
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -759,16 +848,19 @@ class PlayerActivity : ComponentActivity() {
         private const val EXTRA_URLS = "channel_urls"
         private const val EXTRA_NAME = "channel_name"
         private const val EXTRA_IS_CATCHUP = "is_catchup_playback"
+        private const val EXTRA_SELECTION_STARTED = "selection_started"
         private const val CHANNEL_INFO_DURATION_MS = 4_000L
         private const val PLAYBACK_ACTIONS_DURATION_MS = 4_000L
 
         fun createIntent(context: Context, channel: Channel): Intent =
             Intent(context, PlayerActivity::class.java)
+                .putExtra(EXTRA_SELECTION_STARTED, SystemClock.elapsedRealtime())
                 .putStringArrayListExtra(EXTRA_URLS, ArrayList(channel.urls))
                 .putExtra(EXTRA_NAME, channel.name)
 
         fun createCatchupIntent(context: Context, channel: Channel, programme: Programme): Intent =
             Intent(context, PlayerActivity::class.java)
+                .putExtra(EXTRA_SELECTION_STARTED, SystemClock.elapsedRealtime())
                 .putStringArrayListExtra(EXTRA_URLS, ArrayList(catchupPlaybackUrls(channel, programme)))
                 .putExtra(EXTRA_NAME, channel.name)
                 .putExtra(EXTRA_IS_CATCHUP, true)

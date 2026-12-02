@@ -31,11 +31,15 @@ internal object PlaybackTuning {
 internal fun prioritizePlaybackUrls(
     urls: List<String>,
     firstFrameMs: (String) -> Long? = { null },
+    decodeFit: (String) -> DecodeFit = { DecodeFit.UNKNOWN },
     failureCount: (String) -> Int
 ): List<String> = urls.map { url ->
     val failures = failureCount(url).coerceIn(0, 8)
-    url to ((firstFrameMs(url) ?: 2_500L) + failures * 5_000L)
-}.sortedBy { it.second }.map { it.first }
+    val fit = decodeFit(url)
+    val bonus = if (fit == DecodeFit.HARDWARE_4K && failures == 0) 500L else 0L
+    val score = (firstFrameMs(url) ?: 2_500L) + failures * 5_000L - bonus
+    Triple(url, fit == DecodeFit.INCOMPATIBLE, score)
+}.sortedWith(compareBy({ it.second }, { it.third })).map { it.first }
 
 internal fun smoothFirstFrameMs(previous: Long?, latest: Long): Long {
     val sample = latest.coerceIn(100L, PlaybackTuning.INITIAL_TIMEOUT_MS)

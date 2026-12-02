@@ -36,7 +36,7 @@ import java.util.Locale
 
 internal enum class PlaybackMenuPage(val title: String) {
     HOME("播放选项"), LINES("播放线路"), PICTURE("画面比例"),
-    AUDIO("音轨"), SUBTITLES("字幕"), SLEEP("睡眠定时"), GUIDE("节目单")
+    DIAGNOSTICS("播放诊断"), AUDIO("音轨"), SUBTITLES("字幕"), SLEEP("睡眠定时"), GUIDE("节目单")
 }
 
 internal data class PlaybackChoice(
@@ -102,7 +102,8 @@ internal fun PlaybackMenu(
     onChannels: () -> Unit,
     onDismiss: () -> Unit,
     timerMinutes: Int = remainingMinutes ?: 0,
-    onPreviousChannel: (() -> Unit)? = null
+    onPreviousChannel: (() -> Unit)? = null,
+    diagnostics: PlaybackDiagnostics = PlaybackDiagnostics()
 ) {
     var page by rememberSaveable { mutableStateOf(PlaybackMenuPage.HOME) }
     var trackRevision by remember { mutableIntStateOf(0) }
@@ -144,6 +145,36 @@ internal fun PlaybackMenu(
                 if (lines.isEmpty()) item { MenuMessage("这个频道暂无可用线路") }
                 items(lines, key = { it.id }) { choice ->
                     PlaybackOptionRow(choice) { onLine(choice.id.toInt()); onDismiss() }
+                }
+            }
+            PlaybackMenuPage.DIAGNOSTICS -> {
+                val signal = diagnostics.signal
+                val metrics = listOf(
+                    "当前线路" to diagnostics.line?.let { "线路 $it" },
+                    "选台到出画" to diagnostics.selectionToFrameMs?.let { "$it ms" },
+                    "当前线路首帧" to diagnostics.firstFrameMs?.let { "$it ms" },
+                    "首次媒体加载" to diagnostics.firstMediaLoadMs?.let { "$it ms" },
+                    "解码器初始化" to diagnostics.decoderMs?.let { "$it ms" },
+                    "分辨率" to signal?.takeIf { it.width > 0 && it.height > 0 }?.let { "${it.width} × ${it.height}" },
+                    "源帧率" to signal?.fps?.takeIf { it.isFinite() && it > 0 }?.let { "$it fps" },
+                    "编码" to signal?.mime?.takeIf { it.isNotBlank() }?.removePrefix("video/"),
+                    "动态范围" to diagnostics.hdr,
+                    "解码方式" to diagnostics.hardware?.let { if (it) "硬解" else "软解" },
+                    "掉帧数" to diagnostics.droppedFrames?.toString()
+                )
+                items(metrics, key = { it.first }) { (label, value) ->
+                    var focused by remember { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .onFocusChanged { focused = it.isFocused }.focusable()
+                        .background(if (focused) AppleUi.SubtleBlue else MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Text(value ?: "未知", Modifier.weight(1f), color = AppleUi.Secondary,
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                    ListSeparator()
                 }
             }
             PlaybackMenuPage.PICTURE -> items(PictureMode.entries) { mode ->
