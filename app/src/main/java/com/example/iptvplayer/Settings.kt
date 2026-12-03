@@ -28,6 +28,7 @@ private const val KEY_ELDER_MODE = "elder_mode"
 private const val KEY_FONT_SIZE = "font_size"
 private const val KEY_RECENT = "recent_channels"
 private const val KEY_STARTUP_MODE = "startup_mode"
+private const val KEY_PARALLEL_LINE_PROBE = "parallel_line_probe"
 private const val KEY_EPG_URL = "epg_url"
 private const val KEY_GLASS_TRANSPARENCY = "glass_transparency"
 private val failRecordLock = Any()
@@ -49,6 +50,13 @@ fun getStartupMode(context: Context): StartupMode =
 
 fun setStartupMode(context: Context, mode: StartupMode) {
     prefs(context).edit().putString(KEY_STARTUP_MODE, mode.name).apply()
+}
+
+internal fun parallelLineProbeEnabled(context: Context): Boolean =
+    prefs(context).getBoolean(KEY_PARALLEL_LINE_PROBE, false)
+
+internal fun setParallelLineProbe(context: Context, enabled: Boolean) {
+    prefs(context).edit().putBoolean(KEY_PARALLEL_LINE_PROBE, enabled).apply()
 }
 
 fun shouldAutoPlay(mode: StartupMode, isTv: Boolean): Boolean = when (mode) {

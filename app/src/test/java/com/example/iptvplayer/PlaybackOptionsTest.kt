@@ -6,14 +6,14 @@ import java.util.Date
 
 class PlaybackOptionsTest {
     @Test fun manualLastLineFallsBackToFirstUntriedLine() {
-        assertEquals(0, nextUntriedLine(listOf("a", "b", "c"), 2, setOf("c")))
-        assertEquals(1, nextUntriedLine(listOf("a", "b", "c"), 2, setOf("a", "c")))
+        assertEquals(listOf("a", "b"), untriedPlaybackLines(listOf("a", "b", "c"), 2, setOf("c")))
+        assertEquals(listOf("b"), untriedPlaybackLines(listOf("a", "b", "c"), 2, setOf("a", "c")))
     }
 
     @Test fun exhaustedAndEmptyLinesDoNotLoop() {
-        assertNull(nextUntriedLine(emptyList(), 0, emptySet()))
-        assertNull(nextUntriedLine(listOf("a", "b", "a"), 2, setOf("a", "b")))
-        assertNull(nextUntriedLine(listOf("a"), 0, setOf("a")))
+        assertEquals(emptyList<String>(), untriedPlaybackLines(emptyList(), 0, emptySet()))
+        assertEquals(emptyList<String>(), untriedPlaybackLines(listOf("a", "b", "a"), 2, setOf("a", "b")))
+        assertEquals(emptyList<String>(), untriedPlaybackLines(listOf("a"), 0, setOf("a")))
     }
 
     @Test fun timerUsesDeadlineAndRoundsRemainingMinutesUp() {

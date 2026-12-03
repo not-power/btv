@@ -8,9 +8,9 @@ enum class PictureMode(val label: String) {
     }
 }
 
-internal fun nextUntriedLine(urls: List<String>, current: Int, failed: Set<String>): Int? =
-    (1..urls.size).map { (current + it).mod(urls.size) }
-        .firstOrNull { urls[it] !in failed }
+internal fun untriedPlaybackLines(urls: List<String>, current: Int, failed: Set<String>): List<String> =
+    (1 until urls.size).map { urls[(current + it).mod(urls.size)] }
+        .filter { it != urls.getOrNull(current) && it !in failed }.distinct()
 
 internal class SleepTimer {
     var deadline: Long? = null

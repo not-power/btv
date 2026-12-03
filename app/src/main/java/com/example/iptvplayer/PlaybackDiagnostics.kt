@@ -99,6 +99,9 @@ internal data class PlaybackDiagnostics(
     val firstMediaLoadMs: Long? = null,
     val firstFrameMs: Long? = null,
     val selectionToFrameMs: Long? = null,
+    val failureToStartMs: Long? = null,
+    val failureToFrameMs: Long? = null,
+    val probeHit: Boolean? = null,
     val droppedFrames: Int? = null
 ) {
     fun update(id: String?, change: (PlaybackDiagnostics) -> PlaybackDiagnostics): PlaybackDiagnostics =

@@ -312,7 +312,7 @@ class AppleUiTest {
             }
         }
         screenshot("channel-panel")
-        compose.onNodeWithContentDescription("下一分组").performClick()
+        compose.onNodeWithContentDescription("选择分组").performClick()
         compose.onNodeWithText("卫视").assertIsDisplayed()
         compose.onNodeWithText(channels[0].name).assertDoesNotExist()
         compose.onNodeWithText("湖南卫视").performScrollTo().performTouchInput { click() }

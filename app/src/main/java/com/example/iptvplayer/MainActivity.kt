@@ -520,6 +520,17 @@ fun ChannelList(
     val isWide = useWideChannelLayout()
     val useSidebarNavigation = isTvDevice(LocalContext.current) ||
         LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val configuration = LocalConfiguration.current
+    val shortLandscape = !useSidebarNavigation &&
+        configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+        configuration.screenHeightDp < 380
+    val navigationHeight = if (shortLandscape) 52.dp else 68.dp
+    val guideStatus = when {
+        EpgCache.configuredUrls.isEmpty() -> "暂无节目单 · 在设置中添加 XMLTV 地址"
+        SourceStatuses.epg.isNotEmpty() && SourceStatuses.epg.all { it.health == SourceHealth.FAILED } ->
+            "节目单加载失败 · 查看源状态"
+        else -> null
+    }
     val glassTransparency = getGlassTransparency(LocalContext.current) / 100f
     val glassState = rememberLiquidGlassProviderState()
     val glassStyle = remember(glassTransparency) {
@@ -547,50 +558,47 @@ fun ChannelList(
                 if (useSidebarNavigation) Spacer(Modifier.width(208.dp))
                 Column(
                     modifier = Modifier.weight(1f).fillMaxHeight()
-                        .padding(bottom = if (useSidebarNavigation) 0.dp else 68.dp)
+                        .padding(bottom = if (useSidebarNavigation) 0.dp else navigationHeight)
                         .padding(
                             horizontal = if (useSidebarNavigation || isWide) UiSpace.PageRegular else UiSpace.PageCompact,
-                            vertical = if (isWide) 20.dp else 8.dp
+                            vertical = if (shortLandscape) 2.dp else if (isWide) 20.dp else 8.dp
                         )
                 ) {
-                    PageHeader(
-                        title = selectedSection.title,
-                        subtitle = "${allChannels.size} 个频道 · 选择节目或直接播放",
-                        compactActions = !isWide,
-                        actions = {
-                            TopBarButtons(elderMode, isTesting, testProgress, onOpenSearch, onRefresh, onSpeedTest)
-                        }
-                    )
-
                     val statusMessage = if (isTesting && testProgress != null) {
                         "正在检测线路  ${testProgress.first}/${testProgress.second}"
                     } else testSummary
-                    if (statusMessage != null) {
+                    PageHeader(
+                        title = selectedSection.title,
+                        subtitle = if (shortLandscape) null else "${allChannels.size} 个频道 · 选择节目或直接播放",
+                        compactActions = shortLandscape || !isWide,
+                        actions = {
+                            TopBarButtons(elderMode, isTesting, testProgress, onOpenSearch, onRefresh, onSpeedTest,
+                                compact = shortLandscape, status = if (shortLandscape) statusMessage else null)
+                        }
+                    )
+
+                    if (!shortLandscape && statusMessage != null) {
                         Text(statusMessage, color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp,
                             modifier = Modifier.padding(top = 6.dp))
                     }
                     val degradedSources = SourceStatuses.channels.count { it.health != SourceHealth.NORMAL }
-                    if (degradedSources > 0) {
+                    if (!shortLandscape && degradedSources > 0) {
                         Text("$degradedSources 个频道源加载异常 · 到设置中查看", color = MaterialTheme.colorScheme.error,
                             fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp).clickable(onClick = onOpenSettings))
                     }
 
-                    Spacer(Modifier.height(if (isWide) 14.dp else 8.dp))
+                    Spacer(Modifier.height(if (shortLandscape) 2.dp else if (isWide) 14.dp else 8.dp))
                     HomeChannelFilters(
                         filters = filters,
                         selectedKey = selectedGroup.key,
                         isWide = isWide,
                         onSelect = { selectedFilterKey = it }
                     )
-                    Spacer(Modifier.height(if (isWide) 12.dp else 8.dp))
+                    Spacer(Modifier.height(if (shortLandscape) 2.dp else if (isWide) 12.dp else 8.dp))
 
-                    if (EpgCache.configuredUrls.isEmpty()) {
-                        Text("暂无节目单 · 在设置中添加 XMLTV 地址", color = AppleUi.Secondary,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(bottom = 8.dp).clickable(onClick = onOpenSettings))
-                    } else if (SourceStatuses.epg.isNotEmpty() &&
-                        SourceStatuses.epg.all { it.health == SourceHealth.FAILED }) {
-                        Text("节目单加载失败 · 查看源状态", color = MaterialTheme.colorScheme.error,
+                    if (!shortLandscape && guideStatus != null) {
+                        Text(guideStatus, color = if (EpgCache.configuredUrls.isEmpty()) AppleUi.Secondary
+                                else MaterialTheme.colorScheme.error,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(bottom = 8.dp).clickable(onClick = onOpenSettings))
                     }
@@ -604,6 +612,10 @@ fun ChannelList(
                         onChannelClick = onChannelClick,
                         onReplayClick = onReplayClick,
                         onToggleFavorite = onToggleFavorite,
+                        compact = shortLandscape,
+                        status = if (shortLandscape) guideStatus
+                            ?: if (degradedSources > 0) "$degradedSources 个频道源加载异常" else null else null,
+                        onStatus = onOpenSettings,
                         modifier = Modifier.weight(1f)
                     )
 
@@ -623,7 +635,7 @@ fun ChannelList(
             HomeBottomNavigation(
                 selected = selectedSection,
                 onSelect = navigate,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(68.dp)
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(navigationHeight)
                     .liquidGlass(glassState, glassStyle)
             )
         }
@@ -645,7 +657,9 @@ private fun TopBarButtons(
     testProgress: Pair<Int, Int>?,
     onOpenSearch: () -> Unit,
     onRefresh: () -> Unit,
-    onSpeedTest: () -> Unit
+    onSpeedTest: () -> Unit,
+    compact: Boolean = false,
+    status: String? = null
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     fun testLabel(): String {
@@ -654,10 +668,12 @@ private fun TopBarButtons(
         else if (isTesting) "测速中" else "测速"
     }
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        ToolbarAction(UiIcons.Search, "搜索", onOpenSearch, showLabel = true)
+        ToolbarAction(UiIcons.Search, "搜索", onOpenSearch, showLabel = !compact)
         Box {
             ToolbarAction(UiIcons.MoreHorizontal, "更多", { menuOpen = !menuOpen }, showLabel = false)
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                if (status != null) Text(status, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall)
                 DropdownMenuItem(text = { Text("刷新频道") }, leadingIcon = { Icon(UiIcons.Refresh, null) }, onClick = {
                     menuOpen = false; onRefresh()
                 })
@@ -743,13 +759,16 @@ private fun ChannelListContent(
     onChannelClick: (Channel) -> Unit,
     onReplayClick: (Channel, Programme) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    status: String? = null,
+    onStatus: () -> Unit = {}
 ) {
     Column(modifier = modifier.fillMaxHeight()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (selectedGroup.key == "all") "全部频道" else selectedGroup.name,
-                style = MaterialTheme.typography.headlineMedium,
+                style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onBackground,
@@ -760,8 +779,9 @@ private fun ChannelListContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp
             )
+            if (status != null) ToolbarAction(UiIcons.Info, status, onStatus, showLabel = false)
         }
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(if (compact) 2.dp else 10.dp))
         if (selectedGroup.channels.isEmpty()) {
             Text(
                 when (selectedGroup.key) {

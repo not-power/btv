@@ -77,11 +77,11 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.platform.LocalContext
 import java.time.ZoneId
@@ -91,6 +91,10 @@ import java.util.concurrent.TimeUnit
 
 enum class PlayerUiState { LOADING, PLAYING, ERROR }
 
+private enum class PlaybackOverlay { NONE, CHANNELS, GROUPS, OPTIONS }
+private data class PanelGroup(val key: String, val label: String, val indices: List<Int>)
+
+@androidx.annotation.OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var player: ExoPlayer? = null
@@ -105,7 +109,7 @@ class PlayerActivity : ComponentActivity() {
     private var isCatchupPlayback by mutableStateOf(false)
     private var currentLineIndex by mutableIntStateOf(0)
     private var failedAttemptUrls by mutableStateOf<Set<String>>(emptySet())
-    private var menuVisible by mutableStateOf(false)
+    private var overlay by mutableStateOf(PlaybackOverlay.NONE)
     private var pictureMode by mutableStateOf(PictureMode.FIT)
     private val sleepTimer = SleepTimer()
     private var sleepRemaining by mutableStateOf<Int?>(null)
@@ -137,22 +141,18 @@ class PlayerActivity : ComponentActivity() {
     private var attemptSequence = 0L
     private var diagnostics by mutableStateOf(PlaybackDiagnostics())
     private val lineTimings by lazy { getSharedPreferences("line_timings", MODE_PRIVATE) }
-    private var lineTransitionInProgress = false
+    private val lineSwitch by lazy { LineSwitchCoordinator(lifecycleScope, ::probeHlsLine) }
+    private val startupPolicy by lazy { LiveStartupLoadPolicy() }
+    private var knownHlsLines = emptySet<String>()
+    private var decodeFits = emptyMap<String, DecodeFit>()
+    private var fallbackFailedAtMs: Long? = null
 
-    // 左侧悬浮频道选择面板：DPAD_LEFT 呼出，面板内上下移动、OK 播放、BACK/LEFT 关闭。
-    private var channelListVisible by mutableStateOf(false)
     private var channelListSelection by mutableIntStateOf(0)
-    private var panelGroups by mutableStateOf<List<Pair<String, List<Int>>>>(emptyList())
+    private var panelGroups by mutableStateOf<List<PanelGroup>>(emptyList())
     private var panelSnapshot = emptyList<Channel>()
     private var panelGroupIndex by mutableIntStateOf(0)
-
-    private val playbackTimeout = Runnable {
-        if (playbackInForeground && player?.playWhenReady == true &&
-            (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt)) {
-            val earlyFallback = !playbackStartedForAttempt && hasAlternateLine()
-            tryNextLine(if (playbackStartedForAttempt) "缓冲超时" else "首帧超时", earlyFallback)
-        }
-    }
+    private var groupSelection by mutableIntStateOf(0)
+    private var lastPanelGroupKey = "all"
 
     private val markPlaybackStable = Runnable {
         if (playerState == PlayerUiState.PLAYING && player?.isPlaying == true) {
@@ -211,9 +211,7 @@ class PlayerActivity : ComponentActivity() {
             .setBackBuffer(PlaybackTuning.BACK_BUFFER_MS, true)
             .build()
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-            .setLoadErrorHandlingPolicy(
-                DefaultLoadErrorHandlingPolicy(PlaybackTuning.LOAD_RETRY_COUNT)
-            )
+            .setLoadErrorHandlingPolicy(startupPolicy)
 
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
@@ -233,9 +231,9 @@ class PlayerActivity : ComponentActivity() {
                                 if (playbackStartedForAttempt ||
                                     !exoPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
                                     playbackStartedForAttempt = true
+                                    endLineStartup()
                                     cancelPlaybackTimeout()
                                 }
-                                lineTransitionInProgress = false
                                 exoPlayer.videoFormat?.let { format ->
                                     updatePlaybackResolution(format.width, format.height)
                                 }
@@ -263,11 +261,6 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
 
-                    override fun onPlayerError(error: PlaybackException) {
-                        AppLog.log("$channelName 线路 ${currentLineIndex + 1} 播放错误：${error.errorCodeName}")
-                        tryNextLine("线路不可用")
-                    }
-
                     override fun onVideoSizeChanged(videoSize: VideoSize) {
                         updatePlaybackResolution(videoSize.width, videoSize.height)
                     }
@@ -286,7 +279,7 @@ class PlayerActivity : ComponentActivity() {
             IptvPlayerTheme(fontScale = fontScaleFor(getFontSize(this))) {
                 val panelGroup = panelGroups.getOrNull(panelGroupIndex)
                 val panelChannels = remember(panelGroup) {
-                    panelGroup?.second?.mapNotNull(panelSnapshot::getOrNull).orEmpty()
+                    panelGroup?.indices?.mapNotNull(panelSnapshot::getOrNull).orEmpty()
                 }
                 PlayerScreen(
                     player = player,
@@ -302,27 +295,27 @@ class PlayerActivity : ComponentActivity() {
                     channelInfoVisible = channelInfoVisible,
                     playbackActionsVisible = playbackActionsVisible,
                     channels = panelChannels,
-                    channelListVisible = channelListVisible,
+                    channelListVisible = overlay == PlaybackOverlay.CHANNELS || overlay == PlaybackOverlay.GROUPS,
+                    optionsVisible = overlay == PlaybackOverlay.OPTIONS,
                     channelListSelection = channelListSelection,
                     playingIndex = panelChannels.indexOfFirst { it.name == channelName },
                     onChannelSelected = ::playPanelChannel,
-                    channelGroupLabel = panelGroup?.first,
-                    onNextChannelGroup = if (panelGroups.size > 1) ::nextPanelGroup else null,
+                    channelGroupLabel = panelGroup?.label,
+                    onNextChannelGroup = if (panelGroups.size > 1) ::openPanelGroups else null,
+                    groupChoices = if (overlay == PlaybackOverlay.GROUPS) panelGroups.map { it.label } else emptyList(),
+                    groupSelection = groupSelection,
+                    onGroupSelected = ::selectPanelGroup,
                     onOpenChannels = { openChannelList() },
-                    onCloseChannels = { channelListVisible = false },
+                    onCloseChannels = ::closeOverlay,
                     onRetry = { startFromFirst() },
                     onBack = { finish() },
                     pictureMode = pictureMode,
-                    onOpenMenu = {
-                        channelListVisible = false
-                        hidePlaybackActions()
-                        menuVisible = true
-                    },
+                    onOpenMenu = { openOverlay(PlaybackOverlay.OPTIONS) },
                     onPlaybackActionsChanged = { visible ->
                         if (visible) showPlaybackActionsBriefly() else hidePlaybackActions()
                     }
                 )
-                if (menuVisible) MenuContent()
+                if (overlay == PlaybackOverlay.OPTIONS) MenuContent()
             }
         }
 
@@ -337,6 +330,14 @@ class PlayerActivity : ComponentActivity() {
         private fun attemptId(event: AnalyticsListener.EventTime): String? =
             if (event.windowIndex in 0 until event.timeline.windowCount)
                 event.timeline.getWindow(event.windowIndex, window).mediaItem.mediaId else null
+
+        override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
+            val id = attemptId(eventTime) ?: return
+            if (id != diagnostics.attemptId) return
+            val code = if (!isCatchupPlayback && !playbackStartedForAttempt) terminalStartupHttpCode(error) else null
+            AppLog.log("线路 ${currentLineIndex + 1} 播放错误：${error.errorCodeName}")
+            tryNextLine(code?.let { "源返回 HTTP $it" } ?: "线路不可用", attemptId = id)
+        }
 
         override fun onVideoInputFormatChanged(
             eventTime: AnalyticsListener.EventTime,
@@ -382,11 +383,13 @@ class PlayerActivity : ComponentActivity() {
         override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
             if (attemptId(eventTime) != diagnostics.attemptId || playbackStartedForAttempt) return
             playbackStartedForAttempt = true
+            endLineStartup()
             if (playbackInForeground) {
                 val elapsed = (renderTimeMs - attemptStartedAtMs).coerceAtLeast(0)
                 val total = selectionStartedAtMs?.let { (renderTimeMs - it).coerceAtLeast(0) }
                 firstFrameMs = elapsed
-                diagnostics = diagnostics.copy(firstFrameMs = elapsed, selectionToFrameMs = total)
+                diagnostics = diagnostics.copy(firstFrameMs = elapsed, selectionToFrameMs = total,
+                    failureToFrameMs = fallbackFailedAtMs?.let { (renderTimeMs - it).coerceAtLeast(0) })
                 AppLog.log("线路 ${currentLineIndex + 1} 首帧 ${elapsed}ms，选台总耗时 ${total?.let { "${it}ms" } ?: "未知"}")
             }
             player?.let {
@@ -414,12 +417,12 @@ class PlayerActivity : ComponentActivity() {
             onLine = ::selectLine,
             onPicture = ::changePictureMode,
             onSleep = ::configureSleepTimer,
-            onChannels = { menuVisible = false; openChannelList() },
-            onDismiss = { menuVisible = false },
+            onChannels = ::openChannelList,
+            onDismiss = ::closeOverlay,
             timerMinutes = sleepDuration,
             diagnostics = diagnostics,
             onPreviousChannel = previousChannelIndex().takeIf { it >= 0 }?.let {
-                { menuVisible = false; switchToPreviousChannel() }
+                { closeOverlay(); switchToPreviousChannel() }
             })
     }
 
@@ -440,8 +443,8 @@ class PlayerActivity : ComponentActivity() {
         if (index !in urls.indices) return
         selectionStartedAtMs = SystemClock.elapsedRealtime()
         failedAttemptUrls = emptySet()
+        lineSwitch.reset()
         currentLineIndex = index
-        lineTransitionInProgress = false
         startPlayback(urls[index], "正在切换线路…")
     }
 
@@ -459,7 +462,7 @@ class PlayerActivity : ComponentActivity() {
 
     /** 换台/选台的公共入口：更新当前频道状态、记录最近观看并从头开始播放。 */
     private fun startChannel(channel: Channel, index: Int, total: Int, action: String) {
-        channelListVisible = false
+        closeOverlay()
         if (channelName.isNotBlank() && channelName != channel.name) previousChannelName = channelName
         channelIndex = index
         channelName = channel.name
@@ -492,36 +495,34 @@ class PlayerActivity : ComponentActivity() {
     // PlayerView 会优先消费方向键，因此需要在 Activity 最外层拦截换台按键。
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (menuVisible) return super.dispatchKeyEvent(event)
+        if (overlay == PlaybackOverlay.OPTIONS) return super.dispatchKeyEvent(event)
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
-        if (event.repeatCount == 0) showPlaybackActionsBriefly()
 
-        if (channelListVisible) {
+        if (overlay == PlaybackOverlay.CHANNELS || overlay == PlaybackOverlay.GROUPS) {
+            val choosingGroup = overlay == PlaybackOverlay.GROUPS
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (event.repeatCount == 0) channelListSelection = (channelListSelection - 1).coerceAtLeast(0)
-                    return true
-                }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (event.repeatCount == 0 &&
-                        channelListSelection + 1 < panelGroups[panelGroupIndex].second.size) {
-                        channelListSelection++
-                    }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    val delta = if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                    if (choosingGroup) groupSelection = (groupSelection + delta).coerceIn(0, panelGroups.lastIndex)
+                    else channelListSelection = (channelListSelection + delta)
+                        .coerceIn(0, panelGroups[panelGroupIndex].indices.lastIndex)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    if (event.repeatCount == 0) playPanelChannel(channelListSelection)
+                    if (event.repeatCount == 0) {
+                        if (choosingGroup) selectPanelGroup(groupSelection) else playPanelChannel(channelListSelection)
+                    }
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (event.repeatCount == 0) nextPanelGroup()
+                    if (!choosingGroup && event.repeatCount == 0) openPanelGroups()
                     return true
                 }
                 KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    channelListVisible = false
+                    if (event.repeatCount == 0) closeOverlay()
                     return true
                 }
-                else -> return true // 面板打开时其余按键一律吃掉，避免误触
+                else -> return super.dispatchKeyEvent(event)
             }
         }
 
@@ -543,10 +544,7 @@ class PlayerActivity : ComponentActivity() {
                 return true
             }
             KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (event.repeatCount == 0) {
-                    hidePlaybackActions()
-                    menuVisible = true
-                }
+                if (event.repeatCount == 0) openOverlay(PlaybackOverlay.OPTIONS)
                 return true
             }
             KeyEvent.KEYCODE_INFO -> {
@@ -557,35 +555,59 @@ class PlayerActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun openOverlay(next: PlaybackOverlay) {
+        hidePlaybackActions()
+        overlay = next
+    }
+
+    private fun closeOverlay() {
+        if (overlay == PlaybackOverlay.GROUPS) {
+            overlay = PlaybackOverlay.CHANNELS
+        } else if (overlay != PlaybackOverlay.NONE) {
+            overlay = PlaybackOverlay.NONE
+            showPlaybackActionsBriefly()
+        }
+    }
+
     /** 呼出左侧悬浮频道面板，选中项定位到当前播放的频道。 */
     private fun openChannelList() {
         val allChannels = ChannelCache.channels
         if (allChannels.isEmpty()) return
         panelSnapshot = allChannels
         panelGroups = buildList {
-            add("全部频道" to allChannels.indices.toList())
+            add(PanelGroup("all", "全部频道", allChannels.indices.toList()))
             val favorites = getFavorites(this@PlayerActivity)
             val favoriteIndices = allChannels.indices.filter { allChannels[it].name in favorites }
-            if (favoriteIndices.isNotEmpty()) add("收藏频道" to favoriteIndices)
+            if (favoriteIndices.isNotEmpty()) add(PanelGroup("favorites", "收藏频道", favoriteIndices))
             allChannels.indices.groupBy { allChannels[it].group }.forEach { (group, indices) ->
-                add(group to indices)
+                add(PanelGroup("group:$group", group, indices))
             }
         }
-        panelGroupIndex = 0
-        channelListSelection = allChannels.indexOfFirst { it.name == channelName }.coerceAtLeast(0)
-        channelListVisible = true
+        selectPanelGroup(panelGroups.indexOfFirst { it.key == lastPanelGroupKey }.coerceAtLeast(0))
     }
 
-    private fun nextPanelGroup() {
+    private fun openPanelGroups() {
         if (panelGroups.size < 2) return
-        panelGroupIndex = (panelGroupIndex + 1) % panelGroups.size
-        channelListSelection = panelGroups[panelGroupIndex].second
+        groupSelection = panelGroupIndex
+        openOverlay(PlaybackOverlay.GROUPS)
+    }
+
+    private fun selectPanelGroup(index: Int) {
+        val group = panelGroups.getOrNull(index) ?: return
+        panelGroupIndex = index
+        lastPanelGroupKey = group.key
+        channelListSelection = group.indices
             .indexOfFirst { panelSnapshot[it].name == channelName }.coerceAtLeast(0)
+        openOverlay(PlaybackOverlay.CHANNELS)
     }
 
     private fun playPanelChannel(index: Int) {
-        val snapshotIndex = panelGroups.getOrNull(panelGroupIndex)?.second?.getOrNull(index) ?: return
+        val snapshotIndex = panelGroups.getOrNull(panelGroupIndex)?.indices?.getOrNull(index) ?: return
         val name = panelSnapshot[snapshotIndex].name
+        if (name == channelName && playerState == PlayerUiState.PLAYING && !isCatchupPlayback) {
+            closeOverlay()
+            return
+        }
         playChannelAt(ChannelCache.channels.indexOfFirst { it.name == name })
     }
 
@@ -600,15 +622,17 @@ class PlayerActivity : ComponentActivity() {
 
     private fun startFromFirst(selectionTimeMs: Long = SystemClock.elapsedRealtime()) {
         selectionStartedAtMs = selectionTimeMs
-        lineTransitionInProgress = false
+        lineSwitch.reset()
         failedAttemptUrls = emptySet()
         val variants = ChannelCache.channels.firstOrNull { it.name == channelName }
             ?.lineQuality.orEmpty().associateBy { it.url }
-        urls = prioritizePlaybackUrls(urls, ::recentFirstFrameMs, decodeFit = { url ->
+        knownHlsLines = variants.values.filter { it.videoVariants.isNotEmpty() }.mapTo(mutableSetOf()) { it.url }
+        decodeFits = urls.associateWith { url ->
             if (isCatchupPlayback) DecodeFit.UNKNOWN else lineDecodeFit(
                 variants[url]?.videoVariants.orEmpty(), recentVideoSignal(url), DeviceVideoDecoders::classify
             )
-        }) { url ->
+        }
+        urls = prioritizePlaybackUrls(urls, ::recentFirstFrameMs, decodeFit = { decodeFits[it] ?: DecodeFit.UNKNOWN }) { url ->
             getFailCount(this, url) + if (!isCatchupPlayback && recentlySlow(url)) 1 else 0
         }
         currentLineIndex = 0
@@ -620,31 +644,34 @@ class PlayerActivity : ComponentActivity() {
         startPlayback(urls.first(), "正在连接直播源…")
     }
 
-    private fun tryNextLine(reason: String, earlyFallback: Boolean = false) {
-        if (lineTransitionInProgress) return
-        lineTransitionInProgress = true
-        cancelPlaybackTimeout()
+    private fun tryNextLine(
+        reason: String, earlyFallback: Boolean = false, attemptId: String = diagnostics.attemptId
+    ) {
+        if (!lineSwitch.acceptFailure(attemptId)) return
+        val failureTime = SystemClock.elapsedRealtime()
         if (earlyFallback) {
             if (!isCatchupPlayback) currentAttemptUrl?.let { url ->
                 lineTimings.edit().putLong("${lineTimingKey(url)}.slow", System.currentTimeMillis()).apply()
             }
         } else recordCurrentAttempt(success = false)
         currentAttemptUrl?.let { failedAttemptUrls = failedAttemptUrls + it }
-        val nextIndex = nextUntriedLine(urls, currentLineIndex, failedAttemptUrls)
+        val candidates = fallbackCandidates()
+        val next = lineSwitch.choose(candidates) { decodeFits[it] != DecodeFit.INCOMPATIBLE }
+        val nextIndex = next?.let(urls::indexOf)
         if (nextIndex != null) {
             currentLineIndex = nextIndex
             AppLog.log("$channelName $reason，切换到线路 ${currentLineIndex + 1}/${urls.size}")
             startPlayback(
                 urls[currentLineIndex],
-                "$reason，正在尝试备用线路…"
+                "$reason，正在尝试备用线路…",
+                failureTime
             )
         } else {
-            showPlaybackError("当前频道的 ${urls.size} 条线路均无法播放，请稍后再试")
+            showPlaybackError("$reason · 当前频道的 ${urls.size} 条线路均无法播放")
         }
-        mainHandler.post { lineTransitionInProgress = false }
     }
 
-    private fun startPlayback(url: String, message: String) {
+    private fun startPlayback(url: String, message: String, failureTime: Long? = null) {
         val exoPlayer = player ?: return
         cancelPlaybackTimeout()
         playerState = PlayerUiState.LOADING
@@ -655,7 +682,13 @@ class PlayerActivity : ComponentActivity() {
         currentAttemptLastResult = null
         playbackStartedForAttempt = false
         attemptStartedAtMs = SystemClock.elapsedRealtime()
-        diagnostics = PlaybackDiagnostics(attemptId = "attempt-${++attemptSequence}", line = currentLineIndex + 1)
+        fallbackFailedAtMs = failureTime
+        diagnostics = PlaybackDiagnostics(
+            attemptId = "attempt-${++attemptSequence}", line = currentLineIndex + 1,
+            probeHit = failureTime?.let { lineSwitch.wasProbed(url) }
+        )
+        lineSwitch.start(diagnostics.attemptId)
+        startupPolicy.startingLive = !isCatchupPlayback
         firstFrameMs = null
         playbackQuality = null
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -677,9 +710,28 @@ class PlayerActivity : ComponentActivity() {
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
         exoPlayer.setMediaItem(mediaItem)
+        failureTime?.let {
+            diagnostics = diagnostics.copy(failureToStartMs = SystemClock.elapsedRealtime() - it)
+        }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         schedulePlaybackTimeout()
+        probeBackupLine()
+    }
+
+    private fun probeBackupLine() {
+        if (!playbackInForeground || playbackStartedForAttempt || isCatchupPlayback) return
+        lineSwitch.probeBackup(parallelLineProbeEnabled(this), fallbackCandidates()) { url ->
+            (url in knownHlsLines || isHlsLineUrl(url)) && decodeFits[url] != DecodeFit.INCOMPATIBLE
+        }
+    }
+
+    private fun fallbackCandidates(): List<String> =
+        untriedPlaybackLines(urls, currentLineIndex, failedAttemptUrls)
+
+    private fun endLineStartup() {
+        startupPolicy.startingLive = false
+        lineSwitch.endStartup()
     }
 
     private fun updatePlaybackResolution(width: Int, height: Int) {
@@ -747,6 +799,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun showPlaybackActionsBriefly() {
+        if (overlay != PlaybackOverlay.NONE) return
         playbackActionsVisible = true
         mainHandler.removeCallbacks(hidePlaybackActionsRunnable)
         mainHandler.postDelayed(hidePlaybackActionsRunnable, PLAYBACK_ACTIONS_DURATION_MS)
@@ -758,20 +811,25 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun cancelPlaybackTimeout() {
-        mainHandler.removeCallbacks(playbackTimeout)
+        lineSwitch.cancelTimeout()
     }
 
     private fun schedulePlaybackTimeout() {
-        mainHandler.removeCallbacks(playbackTimeout)
         val recentTiming = if (playbackStartedForAttempt || isCatchupPlayback) null
             else currentAttemptUrl?.let(::recentFirstFrameMs)
         val timeout = PlaybackTuning.timeoutMs(playbackStartedForAttempt, hasAlternateLine(), recentTiming)
         val elapsed = if (playbackStartedForAttempt) 0L else SystemClock.elapsedRealtime() - attemptStartedAtMs
-        mainHandler.postDelayed(playbackTimeout, (timeout - elapsed).coerceAtLeast(0))
+        lineSwitch.armTimeout(timeout - elapsed) { id ->
+            if (playbackInForeground && player?.playWhenReady == true &&
+                (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt)) {
+                val earlyFallback = !playbackStartedForAttempt && hasAlternateLine()
+                tryNextLine(if (playbackStartedForAttempt) "缓冲超时" else "首帧超时", earlyFallback, id)
+            }
+        }
     }
 
     private fun hasAlternateLine(): Boolean =
-        urls.indices.any { it != currentLineIndex && urls[it] !in failedAttemptUrls }
+        fallbackCandidates().isNotEmpty()
 
     private fun scheduleStablePlaybackMark() {
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -788,12 +846,18 @@ class PlayerActivity : ComponentActivity() {
         }
         playbackInForeground = true
         if (playerState != PlayerUiState.ERROR && resumePlayback) {
+            if (player?.playerError != null) {
+                currentAttemptUrl?.let { startPlayback(it, "正在重新连接…") }
+                return
+            }
+            lineSwitch.start(diagnostics.attemptId)
             if (!playbackStartedForAttempt && selectionStartedAtMs == null) {
                 attemptStartedAtMs = SystemClock.elapsedRealtime()
             }
             player?.play()
             if (playerState == PlayerUiState.LOADING || !playbackStartedForAttempt) {
                 schedulePlaybackTimeout()
+                probeBackupLine()
             } else if (playerState == PlayerUiState.PLAYING) {
                 scheduleStablePlaybackMark()
             }
@@ -803,9 +867,11 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         playbackInForeground = false
+        lineSwitch.reset()
         resumePlayback = player?.playWhenReady == true
         firstFrameMs = null
         selectionStartedAtMs = null
+        fallbackFailedAtMs = null
         updateScreenAwake()
         cancelPlaybackTimeout()
         mainHandler.removeCallbacks(markPlaybackStable)
@@ -895,12 +961,25 @@ fun PlayerScreen(
     playbackActionsVisible: Boolean = true,
     onPlaybackActionsChanged: (Boolean) -> Unit = {},
     channelGroupLabel: String? = null,
-    onNextChannelGroup: (() -> Unit)? = null
+    onNextChannelGroup: (() -> Unit)? = null,
+    optionsVisible: Boolean = false,
+    groupChoices: List<String> = emptyList(),
+    groupSelection: Int = 0,
+    onGroupSelected: (Int) -> Unit = {}
 ) {
     BackHandler(enabled = channelListVisible) { onCloseChannels() }
     val context = LocalContext.current
     val isTv = isTvDevice(context)
     val channelButtonFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val optionsButtonFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var hasOpenedOptions by remember { mutableStateOf(false) }
+    LaunchedEffect(optionsVisible) {
+        if (optionsVisible) hasOpenedOptions = true
+        else if (hasOpenedOptions && !channelListVisible) {
+            androidx.compose.runtime.withFrameNanos { }
+            optionsButtonFocus.requestFocus()
+        }
+    }
     var hasOpenedChannels by remember { mutableStateOf(false) }
     LaunchedEffect(channelListVisible) {
         if (channelListVisible) hasOpenedChannels = true
@@ -968,7 +1047,7 @@ fun PlayerScreen(
             },
             update = { view ->
                 view.player = player
-                view.useController = playerState == PlayerUiState.PLAYING
+                view.useController = playerState == PlayerUiState.PLAYING && !channelListVisible && !optionsVisible
                 view.resizeMode = when (pictureMode) {
                     PictureMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                     PictureMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -1094,12 +1173,14 @@ fun PlayerScreen(
             }
         }
 
-        if (playerState != PlayerUiState.PLAYING || playbackActionsVisible) {
+        if (!channelListVisible && !optionsVisible &&
+            (playerState != PlayerUiState.PLAYING || playbackActionsVisible)) {
             Row(
                 modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ToolbarAction(UiIcons.Sliders, "播放选项", onOpenMenu, showLabel = true)
+                ToolbarAction(UiIcons.Sliders, "播放选项", onOpenMenu,
+                    modifier = Modifier.focusRequester(optionsButtonFocus), showLabel = true)
                 if (!isTv) {
                     ToolbarAction(UiIcons.List, "频道", onOpenChannels,
                         modifier = Modifier.focusRequester(channelButtonFocus), showLabel = true)
@@ -1118,7 +1199,10 @@ fun PlayerScreen(
                 onChannelSelected = onChannelSelected,
                 onClose = onCloseChannels,
                 groupLabel = channelGroupLabel,
-                onNextGroup = onNextChannelGroup
+                onNextGroup = onNextChannelGroup,
+                groupChoices = groupChoices,
+                groupSelection = groupSelection,
+                onGroupSelected = onGroupSelected
             )
         }
     }
@@ -1138,13 +1222,19 @@ fun ChannelSelectOverlay(
     onChannelSelected: (Int) -> Unit,
     onClose: () -> Unit,
     groupLabel: String? = null,
-    onNextGroup: (() -> Unit)? = null
+    onNextGroup: (() -> Unit)? = null,
+    groupChoices: List<String> = emptyList(),
+    groupSelection: Int = 0,
+    onGroupSelected: (Int) -> Unit = {}
 ) {
-    val listState = rememberLazyListState()
+    val choosingGroup = groupChoices.isNotEmpty()
+    val listState = androidx.compose.runtime.key(choosingGroup) { rememberLazyListState() }
     // 选中项变化时滚动到可见位置（居中附近）。用无动画的 scrollToItem，
     // 避免逐帧动画在低端/模拟器环境造成主线程卡顿。
-    LaunchedEffect(channels, selectedIndex) {
-        listState.scrollToItem((selectedIndex - 4).coerceAtLeast(0))
+    LaunchedEffect(channels, selectedIndex, choosingGroup, groupSelection) {
+        val target = if (choosingGroup) groupSelection else selectedIndex
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (visible.none { it.index == target }) listState.scrollToItem(target.coerceAtLeast(0))
     }
 
     // 手机窄屏按屏幕比例取宽，电视/平板用固定宽度（窄一点，少遮挡视频）。
@@ -1167,22 +1257,23 @@ fun ChannelSelectOverlay(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                groupLabel ?: "频道列表",
+                if (choosingGroup) "选择分组" else groupLabel ?: "频道列表",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            Text(
+            if (!choosingGroup) Text(
                 "${channels.size} 个频道",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp
             )
-            if (onNextGroup != null) {
-                ToolbarAction(UiIcons.ChevronRight, "下一分组", onNextGroup, showLabel = false)
+            if (!choosingGroup && onNextGroup != null) {
+                ToolbarAction(UiIcons.List, "选择分组", onNextGroup, showLabel = false)
             }
-            ToolbarAction(UiIcons.X, "关闭频道列表", onClose, showLabel = false)
+            if (choosingGroup) ToolbarAction(UiIcons.ChevronLeft, "返回频道列表", onClose, showLabel = false)
+            else ToolbarAction(UiIcons.X, "关闭频道列表", onClose, showLabel = false)
         }
         Spacer(modifier = Modifier.height(6.dp))
         LazyColumn(
@@ -1192,7 +1283,12 @@ fun ChannelSelectOverlay(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             // 频道列表在播放过程中是静态的，用索引做 key 即可，避免重名频道引发冲突。
-            itemsIndexed(channels) { index, channel ->
+            if (choosingGroup) itemsIndexed(groupChoices) { index, group ->
+                PlaybackOptionRow(PlaybackChoice(index.toString(), group, selected = index == groupSelection)) {
+                    onGroupSelected(index)
+                }
+            }
+            else itemsIndexed(channels) { index, channel ->
                 val selected = index == selectedIndex
                 val playing = index == playingIndex
                 // EPG 节目名：面板打开时显示"正在播什么"。

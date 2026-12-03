@@ -83,6 +83,7 @@ fun SettingsScreen(onOpenSources: () -> Unit, onOpenAdmin: () -> Unit, onBack: (
     var fontSize by remember { mutableIntStateOf(getFontSize(context)) }
     var glassTransparency by remember { mutableIntStateOf(getGlassTransparency(context)) }
     var startupMode by remember { mutableStateOf(getStartupMode(context)) }
+    var parallelProbe by remember { mutableStateOf(parallelLineProbeEnabled(context)) }
     var epgUrl by remember { mutableStateOf(getEpgUrl(context).orEmpty()) }
     var epgError by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -154,6 +155,13 @@ fun SettingsScreen(onOpenSources: () -> Unit, onOpenAdmin: () -> Unit, onBack: (
                     startupMode = StartupMode.entries[it]
                 }
                 Spacer(modifier = Modifier.height(18.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("并发探测备用线路", fontSize = 16.sp)
+                        Text("仅适用于允许多连接的频道源。", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = parallelProbe, onCheckedChange = { parallelProbe = it })
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("老人模式", color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp)
@@ -256,6 +264,7 @@ fun SettingsScreen(onOpenSources: () -> Unit, onOpenAdmin: () -> Unit, onBack: (
                         setFontSize(context, fontSize)
                         setGlassTransparency(context, glassTransparency)
                         setStartupMode(context, startupMode)
+                        setParallelLineProbe(context, parallelProbe)
                         if (epgUrl.trim() != getEpgUrl(context).orEmpty()) setEpgUrl(context, epgUrl)
                         onBack()
                     }
